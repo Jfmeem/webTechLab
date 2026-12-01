@@ -50,19 +50,22 @@ def create_access_token(username, user_id, role, expires_in):
     return jwt.encode(payload, secret_key, algorithm=ALGORITHM)
 
 
-def get_current_user(token: Annotated[str, Depends(oauth2_bearer)]):
+def get_current_user(token: Annotated[str, Depends(oauth2_bearer)], db: db_dependency):
     try:
-        payload = jwt.decode(token, secret_key, algorithms=[ALGORITHM])
+        payload = jwt.decode(token, secret_key, algorithms=[ALGORITHM], options={"require_exp": True})
     except JWTError:
         raise HTTPException(status_code=401, detail="Invalid token")
 
     username = payload.get("sub")
     user_id = payload.get("id")
-    role = payload.get("role")
-    if username is None or user_id is None or role is None:
+    if username is None or type(user_id) is not int:
         raise HTTPException(status_code=401, detail="Invalid token")
 
-    return {"username": username, "user_id": user_id, "role": role}
+    user = db.query(User).filter(User.id == user_id, User.username == username).first()
+    if user is None:
+        raise HTTPException(status_code=401, detail="Account not found")
+
+    return {"username": user.username, "user_id": user.id, "role": user.role}
 
 
 @router.post("/users", status_code=201)

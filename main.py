@@ -4,15 +4,21 @@ from fastapi import Depends, FastAPI, HTTPException
 from sqlalchemy.orm import Session
 
 from database import get_db
-from models import ServiceListing, User
-from router import auth
+from models import ServiceListing
+from router import admin, auth
 from schemas import ListingCreate, ListingUpdate
 
 
 app = FastAPI(title="SkillSwap")
 app.include_router(auth.router)
+app.include_router(admin.router)
 db_dependency = Annotated[Session, Depends(get_db)]
 user_dependency = Annotated[dict, Depends(auth.get_current_user)]
+
+
+@app.get("/me")
+def read_me(user: user_dependency):
+    return {"id": user["user_id"], "username": user["username"], "role": user["role"]}
 
 
 @app.get("/listings")
@@ -30,11 +36,10 @@ def read_listing(db: db_dependency, listing_id: int):
 
 @app.post("/listings", status_code=201)
 def create_listing(user: user_dependency, db: db_dependency, new_listing: ListingCreate):
-    provider = db.query(User).filter(User.id == user["user_id"]).first()
-    if provider is None or provider.role != "provider":
+    if user["role"] != "provider":
         raise HTTPException(status_code=403, detail="Only providers can create listings")
 
-    listing = ServiceListing(**new_listing.model_dump(), provider_id=provider.id)
+    listing = ServiceListing(**new_listing.model_dump(), provider_id=user["user_id"])
     db.add(listing)
     db.commit()
     return {"id": listing.id, "message": "Listing created successfully"}
