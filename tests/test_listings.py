@@ -1,5 +1,6 @@
 from datetime import timedelta
 from decimal import Decimal
+import re
 
 from sqlalchemy.orm import Session
 
@@ -14,18 +15,29 @@ LISTING = {
 
 def login_headers(client, credentials):
     login = client.post("/login", data=credentials)
-    assert login.status_code == 200
-    assert login.json()["token_type"] == "bearer"
-    return {"Authorization": f"Bearer {login.json()['access_token']}"}
+    assert login.status_code == 202
+    assert "access_token" not in login.json()
+    otp = re.search(r"\b[0-9]{6}\b", client.sent_mail[-1][2]).group()
+    verified = client.post("/login/verify", json={"challenge_id": login.json()["challenge_id"], "otp": otp})
+    assert verified.status_code == 200
+    assert verified.json()["token_type"] == "bearer"
+    return {"Authorization": f"Bearer {verified.json()['access_token']}"}
+
+
+def verify_latest_email(client):
+    token = client.sent_mail[-1][2].splitlines()[2]
+    response = client.post("/verify-email", json={"token": token})
+    assert response.status_code == 200
 
 
 def register_and_login(client, username, role="provider"):
     credentials = {"username": username, "password": "test-password"}
-    registration = client.post("/users", json={**credentials, "role": role})
+    registration = client.post("/users", json={**credentials, "role": role, "email": f"{username}@example.com"})
     assert registration.status_code == 201
     account = registration.json()
     assert set(account) == {"id", "username", "role"}
 
+    verify_latest_email(client)
     return account["id"], login_headers(client, credentials)
 
 
@@ -35,6 +47,9 @@ def create_admin_and_login(client, db_engine):
     credentials = {"username": "admin", "password": "test-password"}
     with Session(bind=db_engine) as db:
         admin_id = create_admin(db, **credentials).id
+    enrolled = client.post("/email/enroll", json={**credentials, "email": "admin@example.com"})
+    assert enrolled.status_code == 202
+    verify_latest_email(client)
     return admin_id, login_headers(client, credentials)
 
 
@@ -131,26 +146,28 @@ def test_me_accepts_regular_users_and_admins(client, db_engine):
 
 def test_admin_signup_requires_the_setup_key(client, monkeypatch):
     credentials = {"username": "swagger_admin", "password": "test-password"}
+    signup = {**credentials, "email": "swagger-admin@example.com"}
     setup_headers = {"X-Admin-Setup-Key": "test-setup-key"}
 
     monkeypatch.delenv("ADMIN_SETUP_KEY", raising=False)
-    assert client.post("/admin/users", json=credentials, headers=setup_headers).status_code == 403
+    assert client.post("/admin/users", json=signup, headers=setup_headers).status_code == 403
 
     monkeypatch.setenv("ADMIN_SETUP_KEY", "test-setup-key")
     _, regular_headers = register_and_login(client, "regular", role="customer")
-    assert client.post("/admin/users", json=credentials, headers=regular_headers).status_code == 403
+    assert client.post("/admin/users", json=signup, headers=regular_headers).status_code == 403
     assert client.post(
-        "/admin/users", json=credentials, headers={"X-Admin-Setup-Key": "wrong-key"}
+        "/admin/users", json=signup, headers={"X-Admin-Setup-Key": "wrong-key"}
     ).status_code == 403
 
-    response = client.post("/admin/users", json=credentials, headers=setup_headers)
+    response = client.post("/admin/users", json=signup, headers=setup_headers)
     assert response.status_code == 201
     account = response.json()
     assert isinstance(account["id"], int)
     assert account == {"id": account["id"], "username": "swagger_admin", "role": "admin"}
+    verify_latest_email(client)
     admin_headers = login_headers(client, credentials)
     assert client.get("/me", headers=admin_headers).json()["role"] == "admin"
-    assert client.post("/admin/users", json=credentials, headers=setup_headers).status_code == 409
+    assert client.post("/admin/users", json=signup, headers=setup_headers).status_code == 409
 
 
 def test_only_admin_can_moderate_listings(client, db_engine):
@@ -158,7 +175,9 @@ def test_only_admin_can_moderate_listings(client, db_engine):
 
     _, owner_headers = register_and_login(client, "owner")
     admin_id, admin_headers = create_admin_and_login(client, db_engine)
-    signup = client.post("/users", json={"username": "other_admin", "password": "123", "role": "admin"})
+    signup = client.post("/users", json={
+        "username": "other_admin", "password": "123", "role": "admin", "email": "other-admin@example.com",
+    })
     assert signup.status_code == 422
 
     created = client.post("/listings", json=LISTING, headers=owner_headers)

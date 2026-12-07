@@ -51,6 +51,7 @@ def client(db_engine, monkeypatch):
     monkeypatch.setenv("JWT_SECRET_KEY", "skillswap-test-signing-key")
     from database import Base, get_db
     from main import app
+    from router import auth
 
     Base.metadata.create_all(bind=db_engine)
 
@@ -60,4 +61,8 @@ def client(db_engine, monkeypatch):
 
     monkeypatch.setitem(app.dependency_overrides, get_db, get_test_db)
     with TestClient(app) as test_client:
+        test_client.sent_mail = []
+        monkeypatch.setattr(
+            auth, "send_email", lambda to, subject, body: test_client.sent_mail.append((to, subject, body))
+        )
         yield test_client

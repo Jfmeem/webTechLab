@@ -3,11 +3,10 @@ from hmac import compare_digest
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException
-from passlib.exc import PasswordSizeError, PasswordValueError
 from pydantic import BaseModel, Field
-from sqlalchemy.exc import IntegrityError
 
-from models import ServiceListing, User
+from auth_codes import lock_user
+from models import ServiceListing
 from router import auth
 
 
@@ -18,21 +17,14 @@ user_dependency = Annotated[dict, Depends(auth.get_current_user)]
 class CreateAdmin(BaseModel):
     username: str = Field(min_length=1)
     password: str = Field(min_length=1)
+    email: auth.EmailAddress
 
 
 def create_admin(db, username, password):
     if not username or not password:
         raise ValueError("Username and password are required.")
 
-    admin = User(username=username, hash_password=auth.bcrypt_context.hash(password), role="admin")
-    db.add(admin)
-    try:
-        db.commit()
-    except IntegrityError:
-        db.rollback()
-        raise ValueError("Username already exists. Choose a new username.") from None
-
-    return admin
+    return auth.register_account(db, username, password, "admin")
 
 
 @router.post("/users", status_code=201)
@@ -47,12 +39,8 @@ def create_admin_user(
     ):
         raise HTTPException(status_code=403, detail="Invalid or missing admin setup key")
 
-    try:
-        admin = create_admin(db, new_admin.username, new_admin.password)
-    except (PasswordSizeError, PasswordValueError):
-        raise HTTPException(status_code=422, detail="Password is too long or contains an unsupported character")
-    except ValueError as error:
-        raise HTTPException(status_code=409, detail=str(error))
+    admin = auth.register_account(db, new_admin.username, new_admin.password, "admin", new_admin.email)
+    auth.send_verification(db, lock_user(db, admin.id))
 
     return {"id": admin.id, "username": admin.username, "role": admin.role}
 
