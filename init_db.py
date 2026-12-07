@@ -11,6 +11,9 @@ def init_db():
             connection.execute(text(
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT FALSE"
             ))
+            connection.execute(text(
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS session_version INTEGER NOT NULL DEFAULT 0"
+            ))
             connection.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_email ON users (email)"))
         models.Base.metadata.create_all(bind=connection)
 

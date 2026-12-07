@@ -23,6 +23,7 @@ class User(Base):
     role = Column(String, nullable=False, default="customer")
     email = Column(String(254), unique=True, index=True)
     email_verified = Column(Boolean, nullable=False, server_default=false())
+    session_version = Column(Integer, nullable=False, server_default="0")
 
 
 class AuthChallenge(Base):

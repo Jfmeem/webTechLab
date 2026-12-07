@@ -1,9 +1,10 @@
+import logging
 import os
 from datetime import datetime, timedelta, timezone
 from secrets import randbelow, token_urlsafe
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer, OAuth2PasswordRequestForm
 from jose import JWTError, jwt
 from passlib.context import CryptContext
@@ -15,10 +16,11 @@ from sqlalchemy.orm import Session
 from auth_codes import consume_challenge, issue_challenge, lock_user
 from database import get_db
 from mailer import send_email
-from models import User
+from models import AuthChallenge, User
 
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 bcrypt_context = CryptContext(schemes=["bcrypt"], deprecated="auto", bcrypt__truncate_error=True)
 bearer = HTTPBearer(bearerFormat="JWT")
 db_dependency = Annotated[Session, Depends(get_db)]
@@ -26,6 +28,7 @@ ALGORITHM = "HS256"
 EmailAddress = Annotated[str, Field(max_length=254, pattern=r"^[A-Za-z0-9._%+!'-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")]
 
 secret_key = os.environ["JWT_SECRET_KEY"]
+RESET_REQUEST_MESSAGE = "If this email is verified, a password reset token will be sent."
 
 
 class CreateUser(BaseModel):
@@ -50,6 +53,15 @@ class VerifyLogin(BaseModel):
     otp: str = Field(pattern=r"^[0-9]{6}$")
 
 
+class ForgotPassword(BaseModel):
+    email: EmailAddress
+
+
+class ResetPassword(BaseModel):
+    token: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=1, max_length=72)
+
+
 def authenticate_user(username, password, db):
     if len(password.encode("utf-8")) > 72 or "\x00" in password:
         return None
@@ -57,17 +69,20 @@ def authenticate_user(username, password, db):
     user = db.query(User).filter(User.email == username.lower()).first() if "@" in username else None
     if user is None:
         user = db.query(User).filter(User.username == username).first()
+    if user is not None:
+        user = lock_user(db, user.id)
     if user is not None and bcrypt_context.verify(password, user.hash_password):
         return user
     return None
 
 
-def create_access_token(username, user_id, role, expires_in):
+def create_access_token(username, user_id, role, expires_in, session_version=0):
     payload = {
         "sub": username,
         "id": user_id,
         "role": role,
         "otp_verified": True,
+        "session_version": session_version,
         "exp": datetime.now(timezone.utc) + expires_in,
     }
     return jwt.encode(payload, secret_key, algorithm=ALGORITHM)
@@ -87,6 +102,8 @@ def get_current_user(credentials: Annotated[HTTPAuthorizationCredentials, Depend
     user = db.query(User).filter(User.id == user_id, User.username == username).first()
     if user is None or not user.email_verified:
         raise HTTPException(status_code=401, detail="Account unavailable or email unverified")
+    if payload.get("session_version", 0) != user.session_version:
+        raise HTTPException(status_code=401, detail="Session expired. Sign in again.")
 
     return {"username": user.username, "user_id": user.id, "role": user.role}
 
@@ -138,8 +155,7 @@ def enroll_email(db: db_dependency, details: EnrollEmail):
     if user is None:
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
-    user = lock_user(db, user.id)
-    if user is None or user.email_verified:
+    if user.email_verified:
         raise HTTPException(status_code=409, detail="This account cannot enroll another email")
     user.email = details.email.lower()
     send_verification(db, user)
@@ -163,8 +179,7 @@ def login_user(db: db_dependency, form_data: Annotated[OAuth2PasswordRequestForm
     if user is None:
         raise HTTPException(status_code=401, detail="Invalid username or password")
 
-    user = lock_user(db, user.id)
-    if user is None or not user.email_verified:
+    if not user.email_verified:
         raise HTTPException(status_code=403, detail="Verify your email before signing in")
 
     otp = f"{randbelow(1_000_000):06d}"
@@ -180,6 +195,68 @@ def verify_login(db: db_dependency, details: VerifyLogin):
     user = consume_challenge(db, details.challenge_id, "login", details.otp, secret_key)
     if not user.email_verified:
         raise HTTPException(status_code=401, detail="Email verification required")
-    token = create_access_token(user.username, user.id, user.role, timedelta(minutes=30))
+    token = create_access_token(user.username, user.id, user.role, timedelta(minutes=30), user.session_version)
     db.commit()
     return {"access_token": token, "token_type": "bearer"}
+
+
+def send_recovery_email(recipient, subject, body):
+    try:
+        send_email(recipient, subject, body)
+    except HTTPException:
+        logger.warning("SkillSwap password recovery email could not be delivered.")
+
+
+@router.post("/forgot-password", status_code=202)
+def forgot_password(db: db_dependency, details: ForgotPassword, background_tasks: BackgroundTasks):
+    email = details.email.lower()
+    user_id = db.query(User.id).filter(User.email == email, User.email_verified.is_(True)).scalar()
+    if user_id is None:
+        return {"message": RESET_REQUEST_MESSAGE}
+
+    user = lock_user(db, user_id)
+    if user is None or not user.email_verified or user.email != email:
+        return {"message": RESET_REQUEST_MESSAGE}
+
+    token = token_urlsafe(32)
+    try:
+        identifier = issue_challenge(db, user.id, "password_reset", token, secret_key, lifetime=900)
+    except HTTPException as error:
+        if error.status_code != 429:
+            raise
+        return {"message": RESET_REQUEST_MESSAGE}
+
+    db.commit()
+    background_tasks.add_task(
+        send_recovery_email, email, "Reset your SkillSwap password",
+        f"Use this token in POST /reset-password:\n\n{identifier}.{token}\n\nIt expires in 15 minutes.",
+    )
+    return {"message": RESET_REQUEST_MESSAGE}
+
+
+@router.post("/reset-password")
+def reset_password(db: db_dependency, details: ResetPassword, background_tasks: BackgroundTasks):
+    identifier, separator, token = details.token.partition(".")
+    if not separator or not identifier or not token:
+        raise HTTPException(status_code=401, detail="Invalid or expired reset token")
+
+    user = consume_challenge(db, identifier, "password_reset", token, secret_key)
+    if not user.email_verified:
+        raise HTTPException(status_code=401, detail="Invalid or expired reset token")
+
+    try:
+        user.hash_password = bcrypt_context.hash(details.new_password)
+    except (PasswordSizeError, PasswordValueError):
+        raise HTTPException(status_code=422, detail="Password is too long or contains an unsupported character")
+
+    user.session_version += 1
+    pending_login = db.get(AuthChallenge, (user.id, "login"))
+    if pending_login is not None:
+        db.delete(pending_login)
+    email = user.email
+    db.commit()
+    background_tasks.add_task(
+        send_recovery_email, email, "Your SkillSwap password changed",
+        "Your SkillSwap password was reset. Sign in again with your new password.",
+    )
+    return {"message": "Password reset. Sign in with your new password."}
